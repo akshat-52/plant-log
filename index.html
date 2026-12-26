@@ -135,7 +135,9 @@ label{color:var(--dim);font-size:14px}label input{color:var(--ink);font-size:18p
 // ----- Storage -----
 // plant-log.plants : [{ id, name, createdAt, logs: [{ id, text, at }] }]
 // plant-log.sort : { by: 'water' | 'name', desc: boolean }
-// plant-log.photo.<id> : the plant's photo, shrunk, as a data: URL
+// Photos are too big for localStorage (about 5 MB in all), so they live in IndexedDB:
+// database "plant-log", store "photos", plant id -> shrunk photo as a data: URL
+// plant-log.photo.<id> : where older versions kept photos. Moved over by loadPhotos().
 const KEY = 'plant-log.plants', PHOTO = 'plant-log.photo.', SORT = 'plant-log.sort'
 const $ = (id) => document.getElementById(id)
 const makeId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -143,6 +145,99 @@ const read = (k) => { try { return localStorage.getItem(k) } catch { return null
 const write = (k, v) => { try { localStorage.setItem(k, v); return true } catch { return false } }
 const drop = (k) => { try { localStorage.removeItem(k) } catch {} }
 const load = () => { try { const p = JSON.parse(read(KEY)); return Array.isArray(p) ? p : [] } catch { return [] } }
+
+// ----- Photos -----
+const photos = new Map() // every photo, in memory, so drawing never has to wait
+let db = null, photosFailed = false
+const HAS_DB = (() => { try { return !!window.indexedDB } catch { return false } })()
+
+function openDb() {
+  return new Promise((ok, fail) => {
+    const q = indexedDB.open('plant-log', 1)
+    const timer = setTimeout(() => fail(new Error('timed out')), 8000)
+    q.onupgradeneeded = () => q.result.createObjectStore('photos')
+    q.onsuccess = () => {
+      clearTimeout(timer)
+      q.result.onclose = () => { db = null }
+      q.result.onversionchange = () => { q.result.close(); db = null }
+      ok(q.result)
+    }
+    q.onerror = () => { clearTimeout(timer); fail(q.error) }
+  })
+}
+// Runs work(store) in one all-or-nothing transaction, and resolves once it is saved
+async function withPhotos(mode, work) {
+  const once = async () => {
+    db ||= await openDb()
+    return new Promise((ok, fail) => {
+      const tx = db.transaction('photos', mode), req = work(tx.objectStore('photos'))
+      tx.oncomplete = () => ok(req?.result)
+      tx.onabort = tx.onerror = () => fail(tx.error)
+    })
+  }
+  try { return await once() }
+  catch (e) {
+    if (e?.name === 'QuotaExceededError') throw e
+    db = null // phones can drop the connection in the background, so reconnect once
+    return once()
+  }
+}
+async function readAllPhotos() {
+  const found = new Map()
+  await withPhotos('readonly', (st) => {
+    st.openCursor().onsuccess = (e) => {
+      const c = e.target.result
+      if (c) { found.set(c.key, c.value); c.continue() }
+    }
+  })
+  return found
+}
+function oldPhotos() {
+  const found = new Map()
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k.startsWith(PHOTO)) found.set(k.slice(PHOTO.length), localStorage.getItem(k))
+    }
+  } catch {}
+  return found
+}
+// Loads photos, moving any that are still in localStorage. An old copy is only
+// deleted after the new one has been saved, read back and found identical.
+async function loadPhotos() {
+  const old = oldPhotos()
+  old.forEach((v, id) => photos.set(id, v))
+  if (!HAS_DB) return
+  try {
+    if (old.size) {
+      try { await withPhotos('readwrite', (st) => { old.forEach((v, id) => st.put(v, id)) }) } catch {}
+    }
+    const saved = await readAllPhotos()
+    saved.forEach((v, id) => { if (!old.has(id)) photos.set(id, v) })
+    old.forEach((v, id) => { if (saved.get(id) === v && read(PHOTO + id) === v) drop(PHOTO + id) })
+    photosFailed = false
+  } catch { photosFailed = true }
+}
+async function savePhotos(list) { // [[id, data], ...], all or none
+  try {
+    if (HAS_DB) {
+      await withPhotos('readwrite', (st) => { list.forEach(([id, v]) => st.put(v, id)) })
+      list.forEach(([id]) => drop(PHOTO + id))
+    } else {
+      const wrote = []
+      for (const [id, v] of list) {
+        if (!write(PHOTO + id, v)) { wrote.forEach((x) => drop(PHOTO + x)); return false }
+        wrote.push(id)
+      }
+    }
+  } catch { return false }
+  list.forEach(([id, v]) => photos.set(id, v))
+  return true
+}
+async function dropPhotos(ids) {
+  ids.forEach((id) => { photos.delete(id); drop(PHOTO + id) })
+  if (HAS_DB) try { await withPhotos('readwrite', (st) => { ids.forEach((id) => st.delete(id)) }) } catch {}
+}
 
 let plants = load()
 let openId = null   // plant shown in the detail dialog
@@ -173,7 +268,7 @@ function ago(t) {
 
 // ----- Drawing -----
 const BLANK = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ececec"/><path d="M50 72V42M50 54C32 54 28 42 28 32c14 0 22 8 22 22ZM50 46c0-12 8-18 22-18 0 12-8 18-22 18Z" fill="#9a9a9a" stroke="#9a9a9a" stroke-width="2"/></svg>')
-const photoOf = (id) => read(PHOTO + id) || BLANK
+const photoOf = (id) => photos.get(id) || BLANK
 function el(tag, cls, text) {
   const e = document.createElement(tag)
   if (cls) e.className = cls
@@ -269,7 +364,7 @@ function toast(text, undo) {
   toastTimer = setTimeout(hideToast, 7000)
 }
 function hideToast() { try { $('toast').hidePopover() } catch {} undoFn = null }
-$('undo').onclick = () => { const f = undoFn; hideToast(); if (f && f() === false) toast('Could not undo: storage is full') }
+$('undo').onclick = async () => { const f = undoFn; hideToast(); if (f && (await f()) === false) toast('Could not undo: storage is full') }
 
 // ----- Logging water -----
 $('logForm').onsubmit = (e) => {
@@ -281,12 +376,12 @@ $('logForm').onsubmit = (e) => {
 }
 $('close').onclick = () => $('detail').close()
 $('del').onclick = () => {
-  const p = plants.find((x) => x.id === editId), pic = read(PHOTO + p.id)
+  const p = plants.find((x) => x.id === editId), pic = photos.get(p.id)
   if (!commit(plants.filter((x) => x.id !== p.id))) return
-  drop(PHOTO + p.id)
+  dropPhotos([p.id])
   $('form').close()
-  toast(p.name + ' deleted', () => {
-    if (pic && !write(PHOTO + p.id, pic)) return false
+  toast(p.name + ' deleted', async () => {
+    if (pic && !(await savePhotos([[p.id, pic]]))) return false
     return commit([...plants, p])
   })
 }
@@ -299,7 +394,7 @@ function showForm(plant) {
   $('formTitle').textContent = plant ? 'Edit plant' : 'Add new plant'
   $('del').hidden = !plant
   $('name').value = plant ? plant.name : ''
-  const pic = plant && read(PHOTO + plant.id)
+  const pic = plant && photos.get(plant.id)
   $('preview').hidden = !pic
   if (pic) $('preview').src = pic
   say('')
@@ -312,7 +407,7 @@ $('cancel').onclick = () => { $('form').close(); if (editId) showDetail(editId) 
 $('camBtn').onclick = () => $('cam').click()
 $('galBtn').onclick = () => $('gal').click()
 
-// Phone photos are several MB and localStorage holds about 5, so shrink them first
+// Phone photos are several MB each, so shrink them first
 async function shrink(file) {
   const url = URL.createObjectURL(file)
   try {
@@ -345,17 +440,29 @@ for (const id of ['cam', 'gal']) $(id).onchange = async (e) => {
 }
 $('form').addEventListener('close', () => { pick++; $('savePlant').disabled = false })
 
-$('plantForm').onsubmit = (e) => {
+let saving = false
+$('plantForm').onsubmit = async (e) => {
   e.preventDefault()
+  if (saving) return
   const name = $('name').value.trim()
   if (!name) return say('Give the plant a name so you can search for it.')
-  const id = editId || makeId(), old = read(PHOTO + id)
-  const full = 'Not saved: this browser is out of storage. Delete a plant you no longer need, then try again.'
-  if (newPhoto && !write(PHOTO + id, newPhoto)) return say(full)
-  const ok = editId ? update(id, () => ({ name })) : commit([...plants, { id, name, createdAt: Date.now(), logs: [] }])
-  if (!ok) { old ? write(PHOTO + id, old) : drop(PHOTO + id); return say(full) }
+  const editing = editId, id = editing || makeId(), pic = newPhoto
+  const full = 'Not saved: this device is out of storage. Free up some space, then try again.'
+  saving = true
+  try {
+    await photosReady
+    const old = photos.get(id)
+    if (pic && !(await savePhotos([[id, pic]]))) return say(full)
+    const ok = editing ? update(id, () => ({ name })) : commit([...plants, { id, name, createdAt: Date.now(), logs: [] }])
+    if (!ok) {
+      if (pic) await (old ? savePhotos([[id, old]]) : dropPhotos([id]))
+      return say(full)
+    }
+  } finally { saving = false }
+  // Ask the browser not to clear this app's data when the phone runs low on space
+  try { navigator.storage?.persist?.().catch(() => {}) } catch {}
   $('form').close()
-  if (editId) showDetail(id)
+  if (editing) showDetail(id)
   else { showSearch(false); render() }
 }
 
@@ -389,8 +496,11 @@ function download(file) {
 }
 $('export').onclick = async () => {
   if (!plants.length) return toast('No plants to export yet')
+  // Never hand over a backup that is quietly missing its photos
+  if (!photosLoaded) return toast('Photos are still loading. Try again in a moment')
+  if (photosFailed) return toast('Photos could not be loaded. Reopen the app, then export')
   const d = new Date(), two = (n) => String(n).padStart(2, '0')
-  const data = { app: 'plant-log', version: 1, exportedAt: d.toISOString(), plants: plants.map((p) => ({ ...p, photo: read(PHOTO + p.id) })) }
+  const data = { app: 'plant-log', version: 1, exportedAt: d.toISOString(), plants: plants.map((p) => ({ ...p, photo: photos.get(p.id) || null })) }
   const name = `plants-backup-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.json`
   const file = new File([JSON.stringify(data)], name, { type: 'application/json' })
   // Home Screen apps on iPhone save files through the share sheet ("Save to Files")
@@ -418,22 +528,21 @@ function parseBackup(text) {
 }
 
 // Importing only adds: nothing already on this device is removed or replaced
-function merge(backup) {
-  const next = plants.map((p) => ({ ...p })), wrote = []
+async function merge(backup) {
+  await photosReady
+  const add = backup.filter((b) => b.photo && !photos.has(b.id)).map((b) => [b.id, b.photo])
+  if (add.length && !(await savePhotos(add))) return null
+  const next = plants.map((p) => ({ ...p }))
   let newPlants = 0, newLogs = 0
   for (const { photo, ...b } of backup) {
     const mine = next.find((p) => p.id === b.id)
     if (mine) {
-      const add = b.logs.filter((l) => !mine.logs.some((m) => m.id === l.id))
-      mine.logs = [...mine.logs, ...add]
-      newLogs += add.length
+      const logs = b.logs.filter((l) => !mine.logs.some((m) => m.id === l.id))
+      mine.logs = [...mine.logs, ...logs]
+      newLogs += logs.length
     } else { next.push(b); newPlants++; newLogs += b.logs.length }
-    if (photo && !read(PHOTO + b.id)) {
-      wrote.push(PHOTO + b.id)
-      if (!write(PHOTO + b.id, photo)) { wrote.forEach(drop); return null }
-    }
   }
-  if (!commit(next)) { wrote.forEach(drop); return null }
+  if (!commit(next)) { await dropPhotos(add.map(([id]) => id)); return null }
   return { newPlants, newLogs }
 }
 const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -445,14 +554,22 @@ $('backupFile').onchange = async (e) => {
   try { backup = parseBackup(await file.text()) } catch { backup = null }
   e.target.value = ''
   if (!backup) return toast('That file is not a plant backup')
-  const done = merge(backup)
-  toast(!done ? 'Not imported: this browser is out of storage'
+  const done = await merge(backup)
+  toast(!done ? 'Not imported: this device is out of storage'
     : done.newPlants || done.newLogs ? `Added ${count(done.newPlants, 'plant')} and ${count(done.newLogs, 'log')}`
     : 'Everything in that backup is already here')
 }
 // Another tab changed the data, or the day rolled over while the app was in the background
-addEventListener('storage', () => { plants = load(); render() })
+addEventListener('storage', async () => { plants = load(); await loadPhotos(); render() })
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { plants = load(); render() } })
+
+// Names show at once, and photos a moment later
+let photosLoaded = false
+const photosReady = loadPhotos().then(() => {
+  photosLoaded = true
+  render()
+  if (photosFailed) toast('Photos could not be loaded. Close and reopen the app')
+})
 
 // Keep half-typed text if the page is updated while open
 const hot = window.claude?.hot

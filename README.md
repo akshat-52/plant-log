@@ -14,10 +14,12 @@ It's one file with no build step. Open `index.html` in a browser.
 
 ## Where the data is stored
 
-Everything is in the browser's `localStorage`, on one device. Nothing is uploaded. Clearing browser data deletes it.
+Everything stays in the browser, on one device. Plants and logs are in `localStorage`. Photos are in IndexedDB, because `localStorage` only holds about 5 MB. Nothing is uploaded. Clearing browser data deletes it.
 
 | Key | Contents |
 | --- | --- |
 | `plant-log.plants` | Plants and their watering logs |
 | `plant-log.sort` | The chosen sort order |
-| `plant-log.photo.<id>` | Each plant's photo, shrunk to at most 560 px |
+| IndexedDB `plant-log`, store `photos` | Each plant's photo, shrunk to at most 560 px |
+
+Older versions kept photos in `localStorage` as `plant-log.photo.<id>`. The app moves them over when it opens, and deletes an old copy only after checking the new one.
