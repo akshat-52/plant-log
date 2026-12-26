@@ -60,6 +60,9 @@ main{padding-block:12px 48px}
 .tile div{padding-top:8px;font-size:14px;line-height:1.35}
 .tile b{display:block;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile .ago{color:var(--dim)}
+#sort{display:flex;gap:22px;margin:-8px 0 6px;font-size:14px}
+#sort button{color:var(--dim);min-height:44px;min-width:44px;text-align:left}
+#sort [aria-pressed=true]{color:var(--ink);font-weight:500}
 #empty{padding:26vh 0;text-align:center}
 #empty h2{font-size:18px}#empty p{font-weight:400;color:var(--dim);margin-top:4px}
 #emptyAdd{margin-top:20px}
@@ -67,6 +70,7 @@ footer{padding-bottom:28px;color:var(--dim);font-size:13px;display:flex;align-it
 footer span{flex:1}footer button{min-width:44px}
 </style>
 <main>
+  <div id="sort" role="group" aria-label="Sort plants" hidden><button id="byWater"></button><button id="byName"></button></div>
   <div id="grid"></div>
   <div id="empty" hidden><h2 id="emptyTitle"></h2><p id="emptyText"></p><button class="main" id="emptyAdd">Add new plant</button></div>
 </main>
@@ -130,8 +134,9 @@ label{color:var(--dim);font-size:14px}label input{color:var(--ink);font-size:18p
 {
 // ----- Storage -----
 // plant-log.plants : [{ id, name, createdAt, logs: [{ id, text, at }] }]
+// plant-log.sort : { by: 'water' | 'name', desc: boolean }
 // plant-log.photo.<id> : the plant's photo, shrunk, as a data: URL
-const KEY = 'plant-log.plants', PHOTO = 'plant-log.photo.'
+const KEY = 'plant-log.plants', PHOTO = 'plant-log.photo.', SORT = 'plant-log.sort'
 const $ = (id) => document.getElementById(id)
 const makeId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
 const read = (k) => { try { return localStorage.getItem(k) } catch { return null } }
@@ -143,6 +148,8 @@ let plants = load()
 let openId = null   // plant shown in the detail dialog
 let editId = null   // plant being edited, or null when adding
 let newPhoto = null // photo picked in the form, not saved yet
+let sort = { by: 'water', desc: false } // longest since watering first
+try { const v = JSON.parse(read(SORT)); if (v?.by === 'name' || v?.by === 'water') sort = { by: v.by, desc: v.desc === true } } catch {}
 let undoFn = null, toastTimer = 0
 
 // Save a new list. If the browser refuses, keep the old one so the screen never lies.
@@ -174,10 +181,33 @@ function el(tag, cls, text) {
   return e
 }
 
+// Never-watered plants count as the oldest. Ties go by name.
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+function compare(a, b) {
+  const n = sort.by === 'name' ? byName(a, b) : lastAt(a) - lastAt(b)
+  return (sort.desc ? -n : n) || byName(a, b)
+}
+function drawSort() {
+  $('sort').hidden = plants.length < 2
+  for (const [id, by, label, up, down] of [['byWater', 'water', 'Last watered', 'oldest first', 'newest first'], ['byName', 'name', 'Name', 'A to Z', 'Z to A']]) {
+    const on = sort.by === by
+    $(id).setAttribute('aria-pressed', on)
+    $(id).textContent = on ? `${label}, ${sort.desc ? down : up}` : label
+  }
+}
+// Tap a sort to use it, tap it again to reverse it
+function setSort(by) {
+  sort = { by, desc: sort.by === by && !sort.desc }
+  write(SORT, JSON.stringify(sort))
+  render()
+}
+$('byWater').onclick = () => setSort('water')
+$('byName').onclick = () => setSort('name')
+
 function render() {
   const q = $('search').value.trim().toLowerCase()
-  // Longest since watering first, so the thirsty ones are on top
-  const list = plants.filter((p) => p.name.toLowerCase().includes(q)).sort((a, b) => lastAt(a) - lastAt(b))
+  const list = plants.filter((p) => p.name.toLowerCase().includes(q)).sort(compare)
+  drawSort()
   $('grid').replaceChildren(...list.map((p) => {
     const tile = el('button', 'tile'), box = el('div'), img = el('img', 'pic'), t = lastAt(p)
     img.src = photoOf(p.id); img.alt = ''
