@@ -6,6 +6,7 @@ A minimal watering log for your plants. Live at https://akshat-52.github.io/plan
 - Tap a plant, type a note (such as "200 ml") and press **Log** to save the date and time
 - Plants that have waited longest for water come first
 - Search, edit, delete and undo
+- Export everything, photos included, to one JSON file, and import it on any device. Importing only adds what's missing
 
 ## Run it
 

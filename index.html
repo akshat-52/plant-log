@@ -5,6 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plant water log</title>
 <meta name="description" content="A minimal plant watering log. Add plants with a photo, tap one and log each time you water it.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Plants">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0c0c" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-512.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#0c0c0c);--soft:light-dark(#f4f4f4,#1c1c1c);--line:light-dark(#e6e6e6,#2b2b2b);--ink:light-dark(#111,#f3f3f3);--dim:light-dark(#6b6b6b,#a0a0a0)}
@@ -55,13 +63,15 @@ main{padding-block:12px 48px}
 #empty{padding:26vh 0;text-align:center}
 #empty h2{font-size:18px}#empty p{font-weight:400;color:var(--dim);margin-top:4px}
 #emptyAdd{margin-top:20px}
-footer{padding-bottom:28px;color:var(--dim);font-size:13px}
+footer{padding-bottom:28px;color:var(--dim);font-size:13px;display:flex;align-items:center;gap:20px}
+footer span{flex:1}footer button{min-width:44px}
 </style>
 <main>
   <div id="grid"></div>
   <div id="empty" hidden><h2 id="emptyTitle"></h2><p id="emptyText"></p><button class="main" id="emptyAdd">Add new plant</button></div>
 </main>
-<footer>developed by @akshat</footer>
+<footer><span>developed by @akshat</span><button id="export">Export</button><button id="import">Import</button></footer>
+<input id="backupFile" type="file" accept="application/json,.json" aria-label="Backup file" hidden>
 
 <style>
 dialog{width:min(420px,calc(100% - 32px));max-height:92dvh;overflow:auto;padding:0;border:0;border-radius:14px;background:var(--bg);color:var(--ink)}
@@ -334,6 +344,82 @@ $('searchBtn').onclick = () => {
 }
 $('search').onkeydown = (e) => { if (e.key === 'Escape') { showSearch(false); render(); $('searchBtn').focus() } }
 $('search').oninput = render
+
+// ----- Backup -----
+// { app: 'plant-log', version: 1, exportedAt, plants: [{ id, name, createdAt, logs, photo }] }
+function download(file) {
+  const url = URL.createObjectURL(file), a = document.createElement('a')
+  a.href = url
+  a.download = file.name
+  document.body.append(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10000)
+  toast('Backup downloaded')
+}
+$('export').onclick = async () => {
+  if (!plants.length) return toast('No plants to export yet')
+  const d = new Date(), two = (n) => String(n).padStart(2, '0')
+  const data = { app: 'plant-log', version: 1, exportedAt: d.toISOString(), plants: plants.map((p) => ({ ...p, photo: read(PHOTO + p.id) })) }
+  const name = `plants-backup-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.json`
+  const file = new File([JSON.stringify(data)], name, { type: 'application/json' })
+  // Home Screen apps on iPhone save files through the share sheet ("Save to Files")
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return toast('Backup exported') }
+    catch (e) { if (e.name === 'AbortError') return }
+  }
+  download(file)
+}
+
+// Checks every field, so a damaged file can't break the app. Throws if it isn't a backup.
+function parseBackup(text) {
+  const d = JSON.parse(text)
+  if (d?.app !== 'plant-log' || !Array.isArray(d.plants)) throw new Error('not a backup')
+  const isId = (v) => typeof v === 'string' && /^[a-z0-9]{1,40}$/.test(v)
+  const isTime = (v) => Number.isFinite(v) && v > 0 && v < 8.64e15
+  const seen = new Set()
+  return d.plants.filter((p) => p && isId(p.id) && typeof p.name === 'string' && p.name.trim() && !seen.has(p.id) && seen.add(p.id)).map((p) => ({
+    id: p.id,
+    name: p.name.trim().slice(0, 60),
+    createdAt: isTime(p.createdAt) ? p.createdAt : Date.now(),
+    logs: (Array.isArray(p.logs) ? p.logs : []).filter((l) => l && isId(l.id) && isTime(l.at) && typeof l.text === 'string').map((l) => ({ id: l.id, text: l.text.slice(0, 200), at: l.at })),
+    photo: typeof p.photo === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(p.photo) ? p.photo : null,
+  }))
+}
+
+// Importing only adds: nothing already on this device is removed or replaced
+function merge(backup) {
+  const next = plants.map((p) => ({ ...p })), wrote = []
+  let newPlants = 0, newLogs = 0
+  for (const { photo, ...b } of backup) {
+    const mine = next.find((p) => p.id === b.id)
+    if (mine) {
+      const add = b.logs.filter((l) => !mine.logs.some((m) => m.id === l.id))
+      mine.logs = [...mine.logs, ...add]
+      newLogs += add.length
+    } else { next.push(b); newPlants++; newLogs += b.logs.length }
+    if (photo && !read(PHOTO + b.id)) {
+      wrote.push(PHOTO + b.id)
+      if (!write(PHOTO + b.id, photo)) { wrote.forEach(drop); return null }
+    }
+  }
+  if (!commit(next)) { wrote.forEach(drop); return null }
+  return { newPlants, newLogs }
+}
+const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+$('import').onclick = () => $('backupFile').click()
+$('backupFile').onchange = async (e) => {
+  const file = e.target.files[0]
+  if (!file) return
+  let backup
+  try { backup = parseBackup(await file.text()) } catch { backup = null }
+  e.target.value = ''
+  if (!backup) return toast('That file is not a plant backup')
+  const done = merge(backup)
+  toast(!done ? 'Not imported: this browser is out of storage'
+    : done.newPlants || done.newLogs ? `Added ${count(done.newPlants, 'plant')} and ${count(done.newLogs, 'log')}`
+    : 'Everything in that backup is already here')
+}
 // Another tab changed the data, or the day rolled over while the app was in the background
 addEventListener('storage', () => { plants = load(); render() })
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { plants = load(); render() } })
